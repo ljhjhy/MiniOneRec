@@ -10,7 +10,7 @@ from data import  EvalD3Dataset, EvalSidDataset
 from LogitProcessor import ConstrainedLogitsProcessor
 from accelerate import Accelerator
 import random
-import bitsandbytes as bnb
+from sft import load_sft_model, HistoryDataCollator
 
 
 
@@ -52,12 +52,12 @@ def main(
 ):
     random.seed(seed)
     set_seed(seed)
-    os.environ["CUDA_VISIBLE_DEVICES"] = "0"
     category_dict = {"Industrial_and_Scientific": "industrial and scientific items", "Office_Products": "office products", "Toys_and_Games": "toys and games", "Sports": "sports and outdoors", "Books": "books"}
     category = category_dict[category]
     print(category)
 
-    model = AutoModelForCausalLM.from_pretrained(base_model, torch_dtype=torch.bfloat16, device_map="auto")
+    model = load_sft_model(base_model, torch_dtype=torch.bfloat16, device_map="auto")
+    history_adapter = getattr(model.config, "history_adapter_enabled", False)
     model.eval()
     with open(info_file, 'r') as f:
         info = f.readlines()
@@ -141,7 +141,7 @@ def main(
     tokenizer.padding_side = "left"
     
     # val_dataset = EvalD3Dataset(train_file=test_data_path, tokenizer=tokenizer, max_len=2560, category=category, test=True, K=K, seed=seed)
-    val_dataset = EvalSidDataset(train_file=test_data_path, tokenizer=tokenizer, max_len=2560, category=category, test=True, K=K, seed=seed)
+    val_dataset = EvalSidDataset(train_file=test_data_path, tokenizer=tokenizer, max_len=2560, category=category, test=True, K=K, seed=seed, history_adapter=history_adapter)
         
     encodings = [val_dataset[i] for i in range(len(val_dataset))]
     # encodings = [val_dataset[i] for i in indexes]
@@ -166,6 +166,15 @@ def main(
             L = len(_["input_ids"])
             padding_encodings["input_ids"].append([tokenizer.pad_token_id] * (maxLen - L) + _["input_ids"])
             attention_mask.append([0] * (maxLen - L) + [1] * L) 
+
+        if history_adapter:
+            model_inputs = HistoryDataCollator(tokenizer, pad_to_multiple_of=None)(encodings)
+        else:
+            model_inputs = {
+                "input_ids": torch.tensor(padding_encodings["input_ids"]),
+                "attention_mask": torch.tensor(attention_mask),
+            }
+        model_inputs = {key: value.to(device) for key, value in model_inputs.items()}
         
         # print(f"num_beams: {num_beams}")
         generation_config = GenerationConfig(
@@ -176,6 +185,7 @@ def main(
             eos_token_id = model.config.eos_token_id,
             max_new_tokens = max_new_tokens,
             do_sample=False,
+            use_cache=True,
             top_k=None,
             top_p=None,
             **kwargs
@@ -191,8 +201,7 @@ def main(
             logits_processor = LogitsProcessorList([clp])
 
             generation_output = model.generate(
-                torch.tensor(padding_encodings["input_ids"]).to(device),
-                attention_mask=torch.tensor(attention_mask).to(device),
+                **model_inputs,
                 generation_config=generation_config,
                 # Passed as a generate() kwarg on purpose. Since transformers
                 # 4.50, values in `generation_config` that equal the *global*

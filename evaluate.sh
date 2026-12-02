@@ -1,9 +1,20 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+: "${CHECKPOINT:?Set CHECKPOINT to the model selected on validation data}"
+: "${CUDA_VISIBLE_DEVICES:?Set CUDA_VISIBLE_DEVICES to your allocated GPU IDs}"
+if [[ ! "$CUDA_VISIBLE_DEVICES" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
+    echo "CUDA_VISIBLE_DEVICES must contain comma-separated GPU IDs" >&2
+    exit 1
+fi
+export CUDA_VISIBLE_DEVICES
+IFS=',' read -r -a gpu_ids <<< "$CUDA_VISIBLE_DEVICES"
 # Industrial_and_Scientific
 # Office_Products
-for category in "Industrial_and_Scientific"
+for category in "${CATEGORY:-Industrial_and_Scientific}"
 do
     # your model path
-    exp_name="xxx"
+    exp_name="$CHECKPOINT"
 
     exp_name_clean=$(basename "$exp_name")
     echo "Processing category: $category with model: $exp_name_clean (STANDARD MODE)"
@@ -14,28 +25,29 @@ do
     
     if [[ ! -f "$test_file" ]]; then
         echo "Error: Test file not found for category $category"
-        continue
+        exit 1
     fi
     if [[ ! -f "$info_file" ]]; then
         echo "Error: Info file not found for category $category"
-        continue
+        exit 1
     fi
     
-    temp_dir="./temp/${category}-${exp_name_clean}"
+    mkdir -p ./temp
+    temp_dir="$(mktemp -d "./temp/${category}-${exp_name_clean}.XXXXXX")"
     echo "Creating temp directory: $temp_dir"
     mkdir -p "$temp_dir"
     
     echo "Splitting test data..."
-    python ./split.py --input_path "$test_file" --output_path "$temp_dir" --cuda_list "0,1,2,3,4,5,6,7"
+    python ./split.py --input_path "$test_file" --output_path "$temp_dir" --cuda_list "$CUDA_VISIBLE_DEVICES"
     
-    if [[ ! -f "$temp_dir/0.csv" ]]; then
+    if [[ ! -f "$temp_dir/${gpu_ids[0]}.csv" ]]; then
         echo "Error: Data splitting failed for category $category"
-        continue
+        exit 1
     fi
     
-    cudalist="0 1 2 3 4 5 6 7"  
+    pids=()
     echo "Starting parallel evaluation (STANDARD MODE)..."
-    for i in ${cudalist}
+    for i in "${gpu_ids[@]}"
     do
         if [[ -f "$temp_dir/${i}.csv" ]]; then
             echo "Starting evaluation on GPU $i for category ${category}"
@@ -47,24 +59,34 @@ do
                 --category ${category} \
                 --test_data_path "$temp_dir/${i}.csv" \
                 --result_json_data "$temp_dir/${i}.json" \
-                --batch_size 8 \
-                --num_beams 50 \
-                --max_new_tokens 256 \
-                --length_penalty 0.0 &
+                --batch_size "${EVAL_BATCH_SIZE:-8}" \
+                --num_beams "${NUM_BEAMS:-50}" \
+                --max_new_tokens "${MAX_NEW_TOKENS:-256}" \
+                --length_penalty 0.0 \
+                --seed "${SEED:-42}" &
+            pids+=("$!")
         else
-            echo "Warning: Split file $temp_dir/${i}.csv not found, skipping GPU $i"
+            echo "Error: Split file $temp_dir/${i}.csv not found" >&2
+            exit 1
         fi
     done
     echo "Waiting for all evaluation processes to complete..."
-    wait
-    
-    result_files=$(ls "$temp_dir"/*.json 2>/dev/null | wc -l)
-    if [[ $result_files -eq 0 ]]; then
-        echo "Error: No result files generated for category $category"
-        continue
+    failed=0
+    for pid in "${pids[@]}"; do
+        if ! wait "$pid"; then failed=1; fi
+    done
+    if [[ "$failed" -ne 0 ]]; then
+        echo "An evaluation worker failed; results will not be merged" >&2
+        exit 1
     fi
     
-    output_dir="./results/${exp_name_clean}"
+    result_files=$(ls "$temp_dir"/*.json 2>/dev/null | wc -l)
+    if [[ $result_files -ne ${#gpu_ids[@]} ]]; then
+        echo "Error: Some evaluation results are missing" >&2
+        exit 1
+    fi
+    
+    output_dir="${RESULT_DIR:-./results/${exp_name_clean}}"
     echo "Creating output directory: $output_dir"
     mkdir -p "$output_dir"
 
@@ -78,10 +100,24 @@ do
     
     if [[ ! -f "$output_dir/final_result_${category}.json" ]]; then
         echo "Error: Result merging failed for category $category"
-        continue
+        exit 1
     fi
     
     echo "Calculating metrics..."
+    python - "$test_file" "$output_dir/final_result_${category}.json" "$info_file" "${NUM_BEAMS:-50}" <<'PY'
+import json
+import sys
+import pandas as pd
+test_path, result_path, info_path, beams = sys.argv[1:]
+with open(result_path) as stream:
+    rows = json.load(stream)
+with open(info_path) as stream:
+    legal = {line.split("\t")[0].strip() for line in stream}
+assert len(rows) == len(pd.read_csv(test_path)), "Missing test records"
+assert all(len(row["predict"]) == int(beams) for row in rows), "Wrong recommendation count"
+assert all(sid.strip() in legal for row in rows for sid in row["predict"]), "Invalid SID"
+print("Verified complete test results:", len(rows))
+PY
     python ./calc.py \
         --path "$output_dir/final_result_${category}.json" \
         --item_path "$info_file"

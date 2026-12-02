@@ -8,6 +8,9 @@ import random
 from tqdm import tqdm
 import os
 import copy
+# CSV 中的 history_item_sid 是“列表的字符串表示”。这里用 literal_eval 安全地还原它，
+# 不再使用能够执行任意 Python 代码的 eval。
+import ast
 import torch.nn.functional as F
 
 class Tokenizer:
@@ -56,8 +59,57 @@ class BaseDataset(Dataset):
     def get_inputs(self):
         inputs = []
         for i in tqdm(range(len(self.data))):
-            inputs.append(self.pre(i))
+            feature = self.pre(i)
+
+            # 原版到此只会保存 input_ids、attention_mask、labels 等普通语言模型输入。
+            # 开启 history_adapter 后，还要把“一串 token 中每个历史商品 SID 的边界”保存下来；
+            # 后续 sft.py 中的历史适配器据此按商品聚合隐藏状态，而不是把整段历史看成无边界文本。
+            # 默认值为 False，因此未开启改进时仍沿用原版数据流程。
+            if feature is not None and getattr(self, "history_adapter_enabled", False):
+                # labels 中 -100 表示 prompt token：它们不参与训练损失；第一个非 -100 的
+                # token 是答案开始处。若是测试样本没有 labels，则整条序列都是 prompt。
+                # 这样即使 max_len 从左侧截断过，也能得到截断后的真实回答边界。
+                labels = feature.get("labels")
+                prompt_stop = len(feature["input_ids"]) if labels is None else next(
+                    (j for j, label in enumerate(labels) if label != -100), len(labels)
+                )
+
+                # 从原始 CSV 读取按时间排序的 SID 列表。普通分词后的 input_ids 不再保留
+                # “哪些 token 属于同一商品”的边界，所以需要在这里重新找回该信息。
+                history_sids = self.data.iloc[i].get("history_item_sid", []) if isinstance(self.data, pd.DataFrame) else []
+                feature = self._add_history_features(feature, history_sids, prompt_stop)
+            inputs.append(feature)
         self.inputs = inputs
+
+    def _add_history_features(self, feature, history_sids, prompt_stop):
+        """为历史适配器补充可见的完整 SID 及“prompt 到答案”的分界位置。"""
+        if isinstance(history_sids, str):
+            history_sids = ast.literal_eval(history_sids)
+
+        # 答案 token 不属于用户历史；只在 prompt 区域找 SID，避免把答案中的 SID 误识别为历史。
+        prompt_ids = feature["input_ids"][:prompt_stop]
+        items, cursor = [], 0
+        for sid in history_sids:
+            # 单独分词每个 SID，随后在 prompt 的 token 序列中按时间顺序寻找完全匹配的位置。
+            # 若 max_len 截掉了一个 SID 的一部分，它不会被加入，避免使用不完整商品表示。
+            sid_ids = self.tokenizer.encode(sid, bos=False, eos=False)
+            if not sid_ids:
+                continue
+            for start in range(cursor, len(prompt_ids) - len(sid_ids) + 1):
+                if prompt_ids[start:start + len(sid_ids)] == sid_ids:
+                    items.append(sid_ids)
+                    # cursor 保证后一个历史商品只能在前一个商品之后匹配，保留时间顺序。
+                    cursor = start + len(sid_ids)
+                    break
+
+        # history_item_ids 形如 [[商品1的 token], [商品2的 token], ...]，
+        # 供 HistoryDataCollator 和 sft.py 的历史适配器使用。
+        feature["history_item_ids"] = items
+
+        # 最后一个 prompt token 的隐藏状态用于预测第一个答案 token，因此把它作为
+        # 历史适配结果注入模型的位置。max(0, ...) 处理空 prompt 的边界情况。
+        feature["history_response_start"] = max(0, prompt_stop - 1)
+        return feature
 
     def get_all(self):
         temp = []
@@ -395,24 +447,31 @@ class SidDataset(CSVBaseDataset):
 
 
 class SidSFTDataset(CSVBaseDataset):
-    def __init__(self, train_file, tokenizer, max_len=2048, sample=-1, test=False, seed=0, category="", K=4, dedup=False):
+    def __init__(self, train_file, tokenizer, max_len=2048, sample=-1, test=False, seed=0, category="", K=4, dedup=False, history_adapter=False):
         super().__init__(train_file, sample, seed, max_len, category, dedup, tokenizer, test)
 
+        # 这是主任务“历史 SID → 下一个 SID”的数据集。sft.py 通过此开关决定是否为
+        # 每条样本额外构建 history_item_ids 和 history_response_start。
+        self.history_adapter_enabled = history_adapter
         self.get_inputs()
 
     def get_history(self, row):
-        row['history_item_sid'] = eval(row['history_item_sid'])
-        L = len(row['history_item_sid']) 
+        value = row['history_item_sid']
+
+        # 原版写法会用 eval 解析后直接修改 Pandas 的 row；现在只创建局部变量，
+        # 既安全，也不会触发 SettingWithCopyWarning。生成的历史文本内容保持不变。
+        history_sids = ast.literal_eval(value) if isinstance(value, str) else list(value)
+        L = len(history_sids)
         history = ""
-        history_str = ", ".join(row["history_item_sid"])
+        history_str = ", ".join(history_sids)
         for i in range(L):
             if i == 0:
-                history += row['history_item_sid'][i]
+                history += history_sids[i]
             else:
-                history += ", " + row['history_item_sid'][i]      
+                history += ", " + history_sids[i]
         target_item = str(row['item_sid'])
         target_item_sid = row["item_sid"]
-        last_history_item_sid = row['history_item_sid'][-1] if row['history_item_sid'] else None
+        last_history_item_sid = history_sids[-1] if history_sids else None
         return {"input": f"The user has interacted with items {history} in chronological order. Can you predict the next possible item that the user may expect?",
                 "output": target_item + "\n",
                 "history_str": history_str,
@@ -596,9 +655,12 @@ Can you predict the next possible item that the user may expect?
 
 class EvalSidDataset(CSVBaseDataset):
 
-    def __init__(self, train_file, tokenizer, max_len=2048, sample=-1, test = False, seed=0, category="", K=4, dedup=False):
+    def __init__(self, train_file, tokenizer, max_len=2048, sample=-1, test = False, seed=0, category="", K=4, dedup=False, history_adapter=False):
         super().__init__(train_file, sample, seed, max_len, category, dedup, tokenizer, test)
 
+        # 评测必须使用和训练相同的历史边界信息；否则会产生“训练时有适配器输入、
+        # 测试时没有”的输入格式不一致问题。
+        self.history_adapter_enabled = history_adapter
         self.get_inputs()  
 
     def generate_example_prompt(self, data_point):
@@ -609,17 +671,20 @@ class EvalSidDataset(CSVBaseDataset):
 """
 
     def get_history(self, row):
-        row['history_item_sid'] = eval(row['history_item_sid'])
-        L = len(row['history_item_sid']) 
+        value = row['history_item_sid']
+
+        # 与训练集相同：安全解析 CSV 中保存为字符串的 SID 列表，不修改原始 row。
+        history_sids = ast.literal_eval(value) if isinstance(value, str) else list(value)
+        L = len(history_sids)
         history = ""
         for i in range(L):
             if i == 0:
-                history += row['history_item_sid'][i]
+                history += history_sids[i]
             else:
-                history += ", " + row['history_item_sid'][i]      
+                history += ", " + history_sids[i]
         target_item = str(row['item_sid'])
         target_item_sid = row["item_sid"]
-        last_history_item_sid = row['history_item_sid'][-1] if row['history_item_sid'] else None
+        last_history_item_sid = history_sids[-1] if history_sids else None
         return {"input": # f"The user has interacted with items {history} in chronological order. Can you predict the next possible item that the user may expect?",
                 f"Can you predict the next possible item the user may expect, given the following chronological interaction history: {history}",
                 "output": target_item + '\n',
@@ -676,7 +741,7 @@ Can you predict the next possible item that the user may expect?
 
 
 class SidItemFeatDataset(JSONBaseDataset):
-    def __init__(self, item_file, index_file, tokenizer=None, max_len=2048, sample=-1, test=False, seed=0, category=""):
+    def __init__(self, item_file, index_file, tokenizer=None, max_len=2048, sample=-1, test=False, seed=0, category="", history_adapter=False):
         """
         Dataset for sid2title and title2sid tasks.
         
@@ -691,6 +756,10 @@ class SidItemFeatDataset(JSONBaseDataset):
             category: Category name for prompts
         """   
         super().__init__(item_file=item_file, index_file=index_file, tokenizer=tokenizer, max_len=max_len, test=test, category=category, dedup=False, seed=seed)
+
+        # SID ↔ 标题辅助任务没有用户历史。保留这个开关是为了在混合三类 SFT 数据时
+        # 保持统一字段；启用后该任务的 history_item_ids 为空，历史适配器不调整它。
+        self.history_adapter_enabled = history_adapter
         
         # Build sid2title and title2sid mappings
         self.sid2title = {}
@@ -1124,7 +1193,7 @@ class RLSidhis2TitleDataset(BaseDataset):
 
 
 class FusionSeqRecDataset(BaseDataset):
-    def __init__(self, train_file, item_file, index_file, tokenizer, max_len=2048, sample=-1, test=False, seed=0, category="", dedup=False):
+    def __init__(self, train_file, item_file, index_file, tokenizer, max_len=2048, sample=-1, test=False, seed=0, category="", dedup=False, history_adapter=False):
         """
         Fusion dataset combining sequence recommendation with item features.
         Uses semantic IDs for user history, outputs item titles or descriptions.
@@ -1142,6 +1211,10 @@ class FusionSeqRecDataset(BaseDataset):
             dedup: Whether to filter duplicate items
         """
         BaseDataset.__init__(self, tokenizer, max_len, test, category, dedup, seed)
+
+        # “历史 SID → 下一个商品标题”辅助任务本身含有用户历史，因此启用开关后也会
+        # 构建历史商品边界，让适配器能同时从该辅助任务学习用户历史表示。
+        self.history_adapter_enabled = history_adapter
         
         # Initialize CSV part
         self.data = pd.read_csv(train_file)
