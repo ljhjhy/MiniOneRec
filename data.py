@@ -88,7 +88,7 @@ class BaseDataset(Dataset):
 
         # 答案 token 不属于用户历史；只在 prompt 区域找 SID，避免把答案中的 SID 误识别为历史。
         prompt_ids = feature["input_ids"][:prompt_stop]
-        items, cursor = [], 0
+        items, positions, cursor = [], [], 0
         for sid in history_sids:
             # 单独分词每个 SID，随后在 prompt 的 token 序列中按时间顺序寻找完全匹配的位置。
             # 若 max_len 截掉了一个 SID 的一部分，它不会被加入，避免使用不完整商品表示。
@@ -98,13 +98,16 @@ class BaseDataset(Dataset):
             for start in range(cursor, len(prompt_ids) - len(sid_ids) + 1):
                 if prompt_ids[start:start + len(sid_ids)] == sid_ids:
                     items.append(sid_ids)
+                    positions.append(list(range(start, start + len(sid_ids))))
                     # cursor 保证后一个历史商品只能在前一个商品之后匹配，保留时间顺序。
                     cursor = start + len(sid_ids)
                     break
 
         # history_item_ids 形如 [[商品1的 token], [商品2的 token], ...]，
-        # 供 HistoryDataCollator 和 sft.py 的历史适配器使用。
+        # history_item_positions 记录对应 token 在 prompt 序列中的精确下标，供 CHiHA 直接从
+        # Transformer 上下文隐藏状态按商品 span 池化。
         feature["history_item_ids"] = items
+        feature["history_item_positions"] = positions
 
         # 最后一个 prompt token 的隐藏状态用于预测第一个答案 token，因此把它作为
         # 历史适配结果注入模型的位置。max(0, ...) 处理空 prompt 的边界情况。

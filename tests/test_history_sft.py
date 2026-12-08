@@ -61,7 +61,9 @@ class HistorySFTTests(unittest.TestCase):
 
     def activate(self):
         with torch.no_grad():
-            self.model.history_adapter.out.weight.normal_(std=0.1)
+            self.model.history_adapter.alpha.fill_(0.25)
+            self.model.history_adapter.recency_bias.normal_(std=0.2)
+            self.model.history_adapter.level_logits.normal_(std=0.2)
 
     def test_zero_initialization_matches_original_qwen(self):
         baseline = Qwen2ForCausalLM(config(self.tokenizer)).eval()
@@ -76,7 +78,7 @@ class HistorySFTTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             Qwen2ForCausalLM(config(self.tokenizer)).save_pretrained(directory)
             model = load_sft_model(directory, history_adapter=True, history_rank=4)
-        self.assertEqual(model.history_adapter.out.weight.count_nonzero().item(), 0)
+        self.assertEqual(model.history_adapter.alpha.count_nonzero().item(), 0)
 
     def test_new_sid_embeddings_match_between_baseline_and_improved(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -129,7 +131,7 @@ class HistorySFTTests(unittest.TestCase):
                 self.assertTrue(torch.isfinite(parameter.grad).all(), name)
                 if step == 1:
                     self.assertGreater(parameter.grad.abs().sum().item(), 0, name)
-            self.assertGreater(self.model.history_adapter.out.weight.grad.abs().sum().item(), 0)
+            self.assertGreater(self.model.history_adapter.alpha.grad.abs().sum().item(), 0)
             optimizer.step()
 
     def test_empty_history_has_zero_contribution_and_defined_gradients(self):
@@ -166,7 +168,7 @@ class HistorySFTTests(unittest.TestCase):
     def test_history_and_queries_are_isolated_between_users(self):
         self.activate()
         changed = copy.deepcopy(self.batch)
-        changed["history_item_ids"][0] = 3
+        changed["history_token_mask"][0, 1].zero_()
         with torch.no_grad():
             expected = self.model(**self.batch).logits
             actual = self.model(**changed).logits
@@ -310,6 +312,58 @@ class HistorySFTTests(unittest.TestCase):
         for row in rows:
             self.assertEqual(len(row["predict"]), 3)
             self.assertTrue(all(prediction in legal for prediction in row["predict"]))
+
+    def test_scale_invariant_residual_norm(self):
+        self.activate()
+        adapter = self.model.history_adapter.eval()
+        h = torch.randn(2, 6, 24)
+        hist = torch.randn(2, 3, 24)
+        hmask = torch.tensor([[True, True, True], [True, False, False]])
+        qmask = torch.tensor([[False, False, False, False, True, True], [False, False, False, False, True, True]])
+        steps = torch.tensor([[-4, -3, -2, -1, 0, 1], [-4, -3, -2, -1, 0, 1]])
+        with torch.no_grad():
+            r1 = (adapter(h, hist, hmask, qmask, steps) - h)[:, 4:].norm(dim=-1) / h[:, 4:].norm(dim=-1)
+            r2 = (adapter(h * 100.0, hist * 0.1, hmask, qmask, steps) - h * 100.0)[:, 4:].norm(dim=-1) / (h * 100.0)[:, 4:].norm(dim=-1)
+        torch.testing.assert_close(r1, r2, rtol=1e-3, atol=1e-3)
+        self.assertGreater(r1.mean().item(), 0.05)
+
+    def test_sid_trie_loss_matches_exact_sibling_ce(self):
+        import torch.nn.functional as F
+        from trie_loss import SIDTrieLoss
+
+        with tempfile.TemporaryDirectory() as directory:
+            idx_path = Path(directory) / "mini.index.json"
+            idx_data = {
+                "0": ["<a_0>", "<b_0>", "<c_0>"],
+                "1": ["<a_0>", "<b_0>", "<c_1>"],
+                "2": ["<a_0>", "<b_1>", "<c_2>"],
+                "3": ["<a_1>", "<b_2>", "<c_3>"],
+            }
+            idx_path.write_text(json.dumps(idx_data))
+            loss_fn = SIDTrieLoss(str(idx_path), self.tokenizer)
+
+            t = lambda tok: self.tokenizer.convert_tokens_to_ids(tok)
+            # Sample 0: valid SID <a_0><b_0><c_0>; Sample 1: plain text (no SID)
+            labels = torch.tensor([
+                [-100, -100, t("<a_0>"), t("<b_0>"), t("<c_0>"), 1],
+                [-100, -100, 2, 2, 2, 1],
+            ])
+            logits = torch.randn(2, 6, len(self.tokenizer), requires_grad=True)
+            actual = loss_fn(logits, labels)
+
+            # Manual exact sibling CE for Sample 0:
+            # shift positions: logits[0, 1] -> <a_0> among {<a_0>, <a_1>}
+            #                  logits[0, 2] -> <b_0> among {<b_0>, <b_1>}
+            #                  logits[0, 3] -> <c_0> among {<c_0>, <c_1>}
+            l0 = F.cross_entropy(logits[0, 1, [t("<a_0>"), t("<a_1>")]].unsqueeze(0), torch.tensor([0]))
+            l1 = F.cross_entropy(logits[0, 2, [t("<b_0>"), t("<b_1>")]].unsqueeze(0), torch.tensor([0]))
+            l2 = F.cross_entropy(logits[0, 3, [t("<c_0>"), t("<c_1>")]].unsqueeze(0), torch.tensor([0]))
+            expected = (l0 + l1 + l2) / 3.0
+            torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+            actual.backward()
+            self.assertTrue(torch.isfinite(logits.grad).all())
+            # Unmasked non-SID sample should get zero gradient from TrieLoss
+            self.assertEqual(logits.grad[1].abs().sum().item(), 0.0)
 
 
 if __name__ == "__main__":

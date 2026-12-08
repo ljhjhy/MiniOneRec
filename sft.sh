@@ -74,7 +74,13 @@ for category in "${CATEGORY:-Industrial_and_Scientific}"; do
             --learning_rate "${LEARNING_RATE:-0.0003}" \
             --cutoff_len "${CUTOFF_LEN:-512}" \
             --history_adapter "$history_adapter" \
-            --history_rank "${HISTORY_RANK:-32}" \
+            --qbh_adapter "${QBH_ADAPTER:-False}" \
+            --qbh_input_bridge "${QBH_INPUT_BRIDGE:-True}" \
+            --qbh_output_bridge "${QBH_OUTPUT_BRIDGE:-True}" \
+            --history_rank "${HISTORY_RANK:-128}" \
+            --history_num_heads "${HISTORY_NUM_HEADS:-4}" \
+            --trie_loss_weight "${TRIE_LOSS_WEIGHT:-0.0}" \
+            --trie_label_smoothing "${TRIE_LABEL_SMOOTHING:-0.0}" \
             --category ${category} \
             --train_from_scratch False \
             --seed "${SEED:-42}" \
