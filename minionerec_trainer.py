@@ -61,6 +61,7 @@ from transformers import (
     )
 
 from LogitProcessor import ConstrainedLogitsProcessor
+from sft import load_sft_model
 from transformers.generation import LogitsProcessor
 import math
 
@@ -268,7 +269,7 @@ class ReReTrainer(Trainer):
             model_init_kwargs["use_cache"] = (
                 False if args.gradient_checkpointing else model_init_kwargs.get("use_cache")
             )
-            model = AutoModelForCausalLM.from_pretrained(model, **model_init_kwargs)
+            model = load_sft_model(model, **model_init_kwargs)
         else:
             model_id = model.config._name_or_path
             if args.model_init_kwargs is not None:
@@ -282,7 +283,7 @@ class ReReTrainer(Trainer):
 
         # Reference model
         if is_deepspeed_zero3_enabled():
-            self.ref_model = AutoModelForCausalLM.from_pretrained(model_id, **model_init_kwargs)
+            self.ref_model = load_sft_model(model_id, **model_init_kwargs)
         elif not is_peft_model(model):
             # If PEFT configuration is not provided, create a reference model based on the initial model.
             self.ref_model = create_reference_model(model)
@@ -623,10 +624,18 @@ class ReReTrainer(Trainer):
         # preventing discrepancies in group formation.
         return RepeatRandomSampler(eval_dataset, self.num_generations, seed=self.args.seed)
 
+    def _extract_qbh_kwargs(self, model, prompt_ids, prompt_mask):
+        unwrapped = self.accelerator.unwrap_model(model) if hasattr(self, "accelerator") else model
+        qbh = getattr(unwrapped, "qbh_adapter", None)
+        if qbh is None:
+            return {}
+        return qbh.extract_history_from_prompt_ids(prompt_ids, prompt_mask)
+
     # Get the per-token log probabilities for the completions for the model and the reference model
-    def _get_per_token_logps(self, model, input_ids, attention_mask, logits_to_keep):
+    def _get_per_token_logps(self, model, input_ids, attention_mask, logits_to_keep, qbh_kwargs=None):
         # We add 1 to `logits_to_keep` because the last logits of the sequence is later excluded
-        logits = model(input_ids=input_ids, attention_mask=attention_mask, logits_to_keep=logits_to_keep + 1).logits
+        extra = qbh_kwargs or {}
+        logits = model(input_ids=input_ids, attention_mask=attention_mask, logits_to_keep=logits_to_keep + 1, **extra).logits
         logits = logits[:, :-1, :]  # (B, L-1, V), exclude the last logit: it corresponds to the next token pred
 
         input_ids = input_ids[:, -logits_to_keep:]
@@ -755,10 +764,11 @@ class ReReTrainer(Trainer):
                     # print(f"dedup_prompt_ids: {dedup_prompt_ids.shape}")
                 
                     # print(f"test_beam: {self.test_beam}")
+                    dedup_qbh = self._extract_qbh_kwargs(unwrapped_model, dedup_prompt_ids, dedup_prompt_mask)
                     with torch.no_grad():
                         test_completion_ids = unwrapped_model.generate(
                             dedup_prompt_ids, attention_mask=dedup_prompt_mask, generation_config=self.test_generation_config,
-                            logits_processor=self.test_lp_list,
+                            logits_processor=self.test_lp_list, **dedup_qbh,
                         )
                     
                     # print(f"test_completion_ids: {test_completion_ids.shape}")
@@ -792,9 +802,10 @@ class ReReTrainer(Trainer):
                     dedup_prompt_ids = torch.stack(dedup_prompt).to(device)
                     dedup_prompt_mask = torch.stack(dedup_mask).to(device)
                     # print(f"dedup_prompt_ids: {dedup_prompt_ids.shape}")
+                    dedup_qbh = self._extract_qbh_kwargs(unwrapped_model, dedup_prompt_ids, dedup_prompt_mask)
                     prompt_completion_ids = unwrapped_model.generate(
                         dedup_prompt_ids, attention_mask=dedup_prompt_mask, generation_config=self.generation_config,
-                        logits_processor=self.logits_processor,
+                        logits_processor=self.logits_processor, **dedup_qbh,
                     )
                     # print(f"prompt_ids: {prompt_ids.shape}")
                     # print(f"prompt_completion_ids: {prompt_completion_ids.shape}")
@@ -811,9 +822,10 @@ class ReReTrainer(Trainer):
                         extended_prompt_mask = torch.stack(lis2).to(device)
                         # print(f"extended_prompt_ids: {extended_prompt_ids.shape}")
                         # print(f"extended_prompt_mask: {extended_prompt_mask.shape}")
+                        ext_qbh = self._extract_qbh_kwargs(unwrapped_model, extended_prompt_ids, extended_prompt_mask)
                         prompt_completion_ids = unwrapped_model.generate(
                             extended_prompt_ids, attention_mask=extended_prompt_mask, generation_config=self.generation_config,
-                            logits_processor=self.logits_processor,
+                            logits_processor=self.logits_processor, **ext_qbh,
                         )
                         prompt_length = prompt_ids.size(1)
                         extended_completion_ids = prompt_completion_ids[:, prompt_length:]
@@ -856,9 +868,10 @@ class ReReTrainer(Trainer):
                         # print(f"dynSam_prompt_completion_ids: {prompt_completion_ids.shape}")
                             
                     else:
+                        full_qbh = self._extract_qbh_kwargs(unwrapped_model, prompt_ids, prompt_mask)
                         prompt_completion_ids = unwrapped_model.generate(
                             prompt_ids, attention_mask=prompt_mask, generation_config=self.generation_config,
-                            logits_processor=self.logits_processor,
+                            logits_processor=self.logits_processor, **full_qbh,
                         )
 
             if self.add_gt:
@@ -899,16 +912,17 @@ class ReReTrainer(Trainer):
         # Concatenate prompt_mask with completion_mask for logit computation
         attention_mask = torch.cat([prompt_mask, completion_mask], dim=1)  # (B*G, P+C)
 
+        qbh_kwargs = self._extract_qbh_kwargs(self.model, prompt_ids, prompt_mask)
         logits_to_keep = completion_ids.size(1)  # we only need to compute the logits for the completion tokens
         with torch.inference_mode():
             if self.ref_model is not None:
                 ref_per_token_logps = self._get_per_token_logps(
-                    self.ref_model, prompt_completion_ids, attention_mask, logits_to_keep
+                    self.ref_model, prompt_completion_ids, attention_mask, logits_to_keep, qbh_kwargs=qbh_kwargs
                 )
             else:
                 with self.accelerator.unwrap_model(self.model).disable_adapter():
                     ref_per_token_logps = self._get_per_token_logps(
-                        self.model, prompt_completion_ids, attention_mask, logits_to_keep
+                        self.model, prompt_completion_ids, attention_mask, logits_to_keep, qbh_kwargs=qbh_kwargs
                     )
 
         # Decode the generated completions
@@ -1035,6 +1049,7 @@ class ReReTrainer(Trainer):
             "ref_per_token_logps": ref_per_token_logps,
             "advantages": advantages,
             "sliced_rewards": sliced_rewards,
+            "qbh_kwargs": qbh_kwargs,
         }
     
 
@@ -1049,7 +1064,9 @@ class ReReTrainer(Trainer):
         attention_mask = torch.cat([prompt_mask, completion_mask], dim=1)
         logits_to_keep = completion_ids.size(1)  # we only need to compute the logits for the completion tokens
 
-        per_token_logps = self._get_per_token_logps(model, input_ids, attention_mask, logits_to_keep)
+        per_token_logps = self._get_per_token_logps(
+            model, input_ids, attention_mask, logits_to_keep, qbh_kwargs=inputs.get("qbh_kwargs")
+        )
 
         ref_per_token_logps = inputs["ref_per_token_logps"]
         per_token_kl = torch.exp(ref_per_token_logps - per_token_logps) - (ref_per_token_logps - per_token_logps) - 1
@@ -1068,6 +1085,11 @@ class ReReTrainer(Trainer):
             loss = -(s_score*advantages - self.beta*sequence_kl).mean()
         else:
             loss = ((per_token_loss * completion_mask).sum(dim=1) / completion_mask.sum(dim=1)).mean()
+        # Keep every QBH parameter touched under DDP / ZeRO even if a microbatch has no SID history.
+        unwrapped = self.accelerator.unwrap_model(model) if hasattr(self, "accelerator") else model
+        qbh_mod = getattr(unwrapped, "qbh_adapter", None)
+        if qbh_mod is not None:
+            loss = loss + 0.0 * sum(p.sum() for p in qbh_mod.parameters() if p.requires_grad)
         # Log the metrics
 
         completion_length = self.accelerator.gather_for_metrics(completion_mask.sum(1)).float().mean().item()

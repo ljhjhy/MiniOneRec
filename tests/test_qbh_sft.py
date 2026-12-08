@@ -59,6 +59,7 @@ def tiny_qbh_config(tokenizer, emb_dim=16):
         tie_word_embeddings=True, pad_token_id=0, eos_token_id=None, bos_token_id=1,
         qbh_emb_dim=emb_dim, qbh_rank=8, qbh_num_heads=2,
         qbh_input_bridge=True, qbh_output_bridge=True,
+        qbh_whitening=True, qbh_center_logits=True,
     )
 
 
@@ -204,6 +205,39 @@ class QBHSFTTests(unittest.TestCase):
         for row in rows:
             self.assertEqual(len(row["predict"]), 3)
             self.assertTrue(all(p in legal for p in row["predict"]))
+
+    def test_zero_mean_centered_output_bridge_and_rl_prompt_extraction(self):
+        # 1. Verify Output Bridge delta mean equals decoupled b_trie[0] and constrained log_softmax is invariant to b_trie!
+        qa = self.model.qbh_adapter
+        with torch.no_grad():
+            qa.disable_output_bridge = False
+            logits_on = self.model(**self.batch).logits[:, -1, :]
+            qa.disable_output_bridge = True
+            logits_off = self.model(**self.batch).logits[:, -1, :]
+            qa.disable_output_bridge = False
+            orig_bias = qa.raw_trie_bias.clone()
+            qa.raw_trie_bias.zero_()
+            logits_zero_bias = self.model(**self.batch).logits[:, -1, :]
+            qa.raw_trie_bias.copy_(orig_bias)
+        delta_l0 = (logits_on - logits_off)[:, qa.l0_token_ids]
+        expected_bias = (10.0 * torch.tanh(qa.raw_trie_bias[0].float())).expand(2)
+        torch.testing.assert_close(delta_l0.mean(dim=-1), expected_bias, rtol=1e-4, atol=1e-4)
+        # Constrained log_softmax over legal children must be strictly invariant to trie_bias!
+        torch.testing.assert_close(
+            torch.log_softmax(logits_on[:, qa.l0_token_ids], dim=-1),
+            torch.log_softmax(logits_zero_bias[:, qa.l0_token_ids], dim=-1),
+            rtol=1e-5, atol=1e-5,
+        )
+
+        # 2. Verify extract_history_from_prompt_ids matches HistoryDataCollator & logits_to_keep parity for GRPO!
+        extracted = qa.extract_history_from_prompt_ids(self.batch["input_ids"], self.batch["attention_mask"])
+        ans = torch.tensor([self.sid(1) + [1], self.sid(5) + [1]], dtype=torch.long)
+        full_ids = torch.cat([self.batch["input_ids"], ans], dim=1)
+        full_mask = torch.cat([self.batch["attention_mask"], torch.ones_like(ans)], dim=1)
+        with torch.no_grad():
+            full_logits = self.model(**(self.batch | {"input_ids": full_ids, "attention_mask": full_mask})).logits[:, -5:, :]
+            rl_logits = self.model(input_ids=full_ids, attention_mask=full_mask, logits_to_keep=5, **extracted).logits
+        torch.testing.assert_close(rl_logits, full_logits, rtol=1e-5, atol=1e-5)
 
 
 if __name__ == "__main__":

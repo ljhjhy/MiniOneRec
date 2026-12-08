@@ -77,6 +77,8 @@ for category in "${CATEGORY:-Industrial_and_Scientific}"; do
             --qbh_adapter "${QBH_ADAPTER:-False}" \
             --qbh_input_bridge "${QBH_INPUT_BRIDGE:-True}" \
             --qbh_output_bridge "${QBH_OUTPUT_BRIDGE:-True}" \
+            --qbh_whitening "${QBH_WHITENING:-True}" \
+            --qbh_center_logits "${QBH_CENTER_LOGITS:-True}" \
             --history_rank "${HISTORY_RANK:-128}" \
             --history_num_heads "${HISTORY_NUM_HEADS:-4}" \
             --trie_loss_weight "${TRIE_LOSS_WEIGHT:-0.0}" \

@@ -31,15 +31,23 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
-def build_qbh_catalog_tensors(index_path: str, emb_path: str, tokenizer):
+def build_qbh_catalog_tensors(index_path: str, emb_path: str, tokenizer, whitening: bool = True):
     """Build catalog embedding & 3-level SID prefix-trie prototype tensors.
 
-    Returns a dict of CPU tensors ready to be registered as persistent buffers
-    inside QBHAdapter (making saved checkpoints 100% self-contained).
+    When `whitening=True`, applies regularized ZCA soft-whitening (subtracting
+    global catalog mean and scaling singular values by (s + eps)^-0.5) before
+    L2 normalization, curing the severe anisotropy / narrow-cone collapse
+    (mean pairwise cos ~0.76, L2 sibling cos ~0.95) in raw LLM item embeddings.
     """
     with open(index_path, "r") as f:
         index_data = json.load(f)
     raw_emb = np.load(emb_path).astype(np.float32)
+    if whitening and raw_emb.shape[0] > 2:
+        centered = raw_emb - raw_emb.mean(axis=0, keepdims=True)
+        _, s, vt = np.linalg.svd(centered, full_matrices=False)
+        # Regularized ZCA soft-whitening keeps the original emb_dim coordinate frame
+        # while expanding pairwise cosine std across the full hypersphere.
+        raw_emb = ((centered @ vt.T) / np.sqrt(s[None, :] + 1e-2)) @ vt
     raw_emb = raw_emb / (np.linalg.norm(raw_emb, axis=-1, keepdims=True) + 1e-8)
     emb_dim = raw_emb.shape[1]
 
@@ -188,6 +196,7 @@ class QBHAdapter(nn.Module):
         max_items: int = 32,
         input_bridge: bool = True,
         output_bridge: bool = True,
+        center_logits: bool = True,
         catalog_shapes: dict = None,
     ):
         super().__init__()
@@ -202,6 +211,7 @@ class QBHAdapter(nn.Module):
         self.max_items = max_items
         self.input_bridge = bool(input_bridge)
         self.output_bridge = bool(output_bridge)
+        self.center_logits = bool(center_logits)
 
         # Runtime ablation switches (for inference-time verification)
         self.disable_input_bridge = False
@@ -244,8 +254,13 @@ class QBHAdapter(nn.Module):
             # tau = 12.0 * tanh(raw_tau): bounded in [-12, 12], smooth O(1) gradients.
             self.gate_hist = nn.Linear(hidden_size, 3)
             self.gate_llm = nn.Linear(hidden_size, 3)
-            self.raw_tau_hist = nn.Parameter(torch.full((3,), 0.20))  # ~2.37 initial scale
-            self.raw_tau_llm = nn.Parameter(torch.full((3,), 0.10))   # ~1.20 initial scale
+            self.raw_tau_hist = nn.Parameter(torch.full((3,), 0.20))  # ~3.95 initial scale
+            self.raw_tau_llm = nn.Parameter(torch.full((3,), 0.10))   # ~1.99 initial scale
+            if self.center_logits:
+                # Decoupled valid-trie validity prior (only active on samples with SID history).
+                # Constant across valid children (invariant under constrained beam search), while
+                # freeing full-vocab SFT from suppressing invalid vocabulary tokens.
+                self.raw_trie_bias = nn.Parameter(torch.tensor([0.255, 0.424, 0.424]))
 
         # Register persistent catalog buffers (populated via load_catalog_tensors or from_pretrained).
         shapes = catalog_shapes or {}
@@ -311,6 +326,9 @@ class QBHAdapter(nn.Module):
             nn.init.zeros_(self.gate_llm.bias)
             nn.init.constant_(self.raw_tau_hist, 0.20)
             nn.init.constant_(self.raw_tau_llm, 0.10)
+            if self.center_logits:
+                with torch.no_grad():
+                    self.raw_trie_bias.copy_(torch.tensor([0.255, 0.424, 0.424], dtype=self.raw_trie_bias.dtype))
 
     def lookup_history_item_embs(self, history_item_ids: torch.Tensor, history_token_mask: torch.Tensor):
         """Resolve each 3-token historical SID in [B, M, T] to its pre-quantization item embedding."""
@@ -475,6 +493,11 @@ class QBHAdapter(nn.Module):
             u_h, u_l, w_h, w_l = self._compute_semantic_queries(hidden[b0, s0], h_embs[b0], h_mask[b0], level=0)
             c0 = self.c0_protos.to(device=device, dtype=torch.float32)  # [n_l0, E]
             delta0 = w_h * (u_h @ c0.T) + w_l * (u_l @ c0.T)            # [N0, n_l0]
+            if self.center_logits:
+                if delta0.shape[-1] > 1:
+                    delta0 = delta0 - delta0.mean(dim=-1, keepdim=True)
+                has_hist0 = h_mask[b0].any(dim=-1, keepdim=True).float()
+                delta0 = delta0 + (10.0 * torch.tanh(self.raw_trie_bias[0].float())) * has_hist0
             tok0 = self.l0_token_ids.to(device=device).unsqueeze(0).expand(b0.shape[0], -1)
             out_logits[b0, s0] = out_logits[b0, s0].scatter_add(1, tok0, delta0.to(dtype))
 
@@ -496,6 +519,12 @@ class QBHAdapter(nn.Module):
                 sim_h = torch.einsum("ne,nce->nc", u_h, c1)
                 sim_l = torch.einsum("ne,nce->nc", u_l, c1)
                 delta1 = (w_h * sim_h + w_l * sim_l).masked_fill(~child_mask, 0.0)
+                if self.center_logits:
+                    cnt1 = child_mask.sum(dim=-1, keepdim=True).clamp_min(1).float()
+                    mean1 = delta1.sum(dim=-1, keepdim=True) / cnt1
+                    has_hist1 = h_mask[b1v].any(dim=-1, keepdim=True).float()
+                    b_trie1 = (10.0 * torch.tanh(self.raw_trie_bias[1].float())) * has_hist1
+                    delta1 = (delta1 - mean1 + b_trie1).masked_fill(~child_mask, 0.0)
                 out_logits[b1v, s1v] = out_logits[b1v, s1v].scatter_add(1, child_tok, delta1.to(dtype))
 
         # --- Level 2: predict <c_k> given (<a_i> = prev_tok_at_pos, <b_j> = tok_at_pos) ---
@@ -522,6 +551,76 @@ class QBHAdapter(nn.Module):
                 sim_h = torch.einsum("ne,nce->nc", u_h, c2)
                 sim_l = torch.einsum("ne,nce->nc", u_l, c2)
                 delta2 = (w_h * sim_h + w_l * sim_l).masked_fill(~child_mask, 0.0)
+                if self.center_logits:
+                    cnt2 = child_mask.sum(dim=-1, keepdim=True).clamp_min(1).float()
+                    mean2 = delta2.sum(dim=-1, keepdim=True) / cnt2
+                    has_hist2 = h_mask[b2v].any(dim=-1, keepdim=True).float()
+                    b_trie2 = (10.0 * torch.tanh(self.raw_trie_bias[2].float())) * has_hist2
+                    delta2 = (delta2 - mean2 + b_trie2).masked_fill(~child_mask, 0.0)
                 out_logits[b2v, s2v] = out_logits[b2v, s2v].scatter_add(1, child_tok, delta2.to(dtype))
 
         return out_logits
+
+    @torch.no_grad()
+    def extract_history_from_prompt_ids(self, prompt_ids: torch.Tensor, prompt_mask: torch.Tensor):
+        """Extract (history_item_ids, history_item_positions, history_token_mask, history_response_start)
+        directly from left-padded prompt_ids for RL/GRPO rollouts and logprob computation.
+
+        Detects all non-overlapping valid 3-token catalog SIDs inside each prompt in chronological order.
+        Non-SID prompts (e.g. RLTitle2SidDataset) naturally produce empty masks (all False).
+        """
+        device = prompt_ids.device
+        B, P = prompt_ids.shape
+        vmax = self.global_to_local.shape[0]
+        g2l = self.global_to_local.to(device=device)
+        l0_map = self.l0_local_to_row.to(device=device)
+        l12_map = self.l12_lookup.to(device=device)
+        l123_map = self.l123_lookup.to(device=device)
+
+        all_ids, all_pos = [], []
+        if P >= 3:
+            in_range = (prompt_ids >= 0) & (prompt_ids < vmax) & (prompt_mask.bool())
+            loc = torch.where(in_range, g2l[prompt_ids.clamp(0, vmax - 1)], torch.full_like(prompt_ids, -1))
+            loc0, loc1, loc2 = loc[:, :-2], loc[:, 1:-1], loc[:, 2:]
+            ok = (loc0 >= 0) & (loc1 >= 0) & (loc2 >= 0)
+            r0 = torch.where(ok, l0_map[loc0.clamp_min(0)], torch.full_like(loc0, -1))
+            ok = ok & (r0 >= 0)
+            r12 = torch.where(ok, l12_map[r0.clamp_min(0), loc1.clamp_min(0)], torch.full_like(loc0, -1))
+            ok = ok & (r12 >= 0)
+            cid = torch.where(ok, l123_map[r12.clamp_min(0), loc2.clamp_min(0)], torch.full_like(loc0, -1))
+            valid = (ok & (cid >= 0)).cpu().tolist()
+            p_cpu = prompt_ids.cpu().tolist()
+            for row_valid, row_ids in zip(valid, p_cpu):
+                r_ids, r_pos, cursor = [], [], 0
+                L = len(row_valid)
+                while cursor < L:
+                    if row_valid[cursor]:
+                        r_ids.append(row_ids[cursor:cursor + 3])
+                        r_pos.append([cursor, cursor + 1, cursor + 2])
+                        cursor += 3
+                    else:
+                        cursor += 1
+                all_ids.append(r_ids)
+                all_pos.append(r_pos)
+        else:
+            all_ids = [[] for _ in range(B)]
+            all_pos = [[] for _ in range(B)]
+
+        max_items = max(1, max(map(len, all_ids)))
+        item_ids = torch.zeros((B, max_items, 3), dtype=torch.long, device=device)
+        item_pos = torch.zeros((B, max_items, 3), dtype=torch.long, device=device)
+        tok_mask = torch.zeros((B, max_items, 3), dtype=torch.bool, device=device)
+        for b, (r_ids, r_pos) in enumerate(zip(all_ids, all_pos)):
+            for m, (tids, plist) in enumerate(zip(r_ids, r_pos)):
+                item_ids[b, m] = torch.tensor(tids, dtype=torch.long, device=device)
+                item_pos[b, m] = torch.tensor(plist, dtype=torch.long, device=device)
+                tok_mask[b, m] = True
+
+        # Left-padded prompts end at index P - 1 (or last non-pad token if right-padded).
+        resp_start = torch.full((B,), max(0, P - 1), dtype=torch.long, device=device)
+        return {
+            "history_item_ids": item_ids,
+            "history_item_positions": item_pos,
+            "history_token_mask": tok_mask,
+            "history_response_start": resp_start,
+        }

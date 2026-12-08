@@ -352,6 +352,8 @@ class QBHQwen2ForCausalLM(Qwen2ForCausalLM):
         config.qbh_num_heads = getattr(config, "qbh_num_heads", 4)
         config.qbh_input_bridge = getattr(config, "qbh_input_bridge", True)
         config.qbh_output_bridge = getattr(config, "qbh_output_bridge", True)
+        config.qbh_whitening = getattr(config, "qbh_whitening", False)
+        config.qbh_center_logits = getattr(config, "qbh_center_logits", False)
         config.qbh_catalog_shapes = getattr(config, "qbh_catalog_shapes", {})
         super().__init__(config)
         self.qbh_adapter = QBHAdapter(
@@ -361,6 +363,7 @@ class QBHQwen2ForCausalLM(Qwen2ForCausalLM):
             num_heads=config.qbh_num_heads,
             input_bridge=config.qbh_input_bridge,
             output_bridge=config.qbh_output_bridge,
+            center_logits=config.qbh_center_logits,
             catalog_shapes=config.qbh_catalog_shapes,
         )
         self.post_init()
@@ -370,8 +373,9 @@ class QBHQwen2ForCausalLM(Qwen2ForCausalLM):
         if isinstance(module, QBHAdapter):
             module._reset_special_parameters()
 
-    def load_qbh_catalog(self, sid_index_path: str, emb_path: str, tokenizer):
-        tensors = build_qbh_catalog_tensors(sid_index_path, emb_path, tokenizer)
+    def load_qbh_catalog(self, sid_index_path: str, emb_path: str, tokenizer, whitening: bool = None):
+        use_whitening = self.config.qbh_whitening if whitening is None else bool(whitening)
+        tensors = build_qbh_catalog_tensors(sid_index_path, emb_path, tokenizer, whitening=use_whitening)
         shapes = self.qbh_adapter.load_catalog_tensors(tensors)
         self.config.qbh_catalog_shapes = shapes
         self.config.qbh_emb_dim = int(tensors["item_embs"].shape[1])
@@ -481,11 +485,16 @@ def load_sft_model(
     qbh_emb_dim=2560,
     qbh_input_bridge=True,
     qbh_output_bridge=True,
+    qbh_whitening=True,
+    qbh_center_logits=True,
     train_from_scratch=False,
     **kwargs,
 ):
     """训练和评测共用的模型加载器，负责区分基线、CHiHA 与 QBH checkpoint。"""
+    use_cache = kwargs.pop("use_cache", None)
     config = AutoConfig.from_pretrained(base_model)
+    if use_cache is not None:
+        config.use_cache = use_cache
 
     saved_qbh = getattr(config, "qbh_adapter_enabled", False)
     saved_history = getattr(config, "history_adapter_enabled", False)
@@ -505,6 +514,8 @@ def load_sft_model(
             config.qbh_num_heads = history_num_heads
             config.qbh_input_bridge = qbh_input_bridge
             config.qbh_output_bridge = qbh_output_bridge
+            config.qbh_whitening = qbh_whitening
+            config.qbh_center_logits = qbh_center_logits
         if train_from_scratch:
             return QBHQwen2ForCausalLM(config)
         if saved_qbh:
@@ -733,6 +744,8 @@ def train(
     qbh_emb_path: str = "",
     qbh_input_bridge: bool = True,
     qbh_output_bridge: bool = True,
+    qbh_whitening: bool = True,
+    qbh_center_logits: bool = True,
     # 历史注意力的总低秩维度与多头数。
     history_rank: int = 128,
     history_num_heads: int = 4,
@@ -782,6 +795,8 @@ def train(
         qbh_emb_dim=qbh_emb_dim,
         qbh_input_bridge=qbh_input_bridge,
         qbh_output_bridge=qbh_output_bridge,
+        qbh_whitening=qbh_whitening,
+        qbh_center_logits=qbh_center_logits,
         train_from_scratch=train_from_scratch,
         torch_dtype=torch.bfloat16,
     )

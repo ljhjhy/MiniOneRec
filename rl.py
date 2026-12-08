@@ -68,6 +68,9 @@ def train(
     item_meta_path: str = "",
     dapo: bool = False,
     gspo: bool = False,
+    save_steps: float = 0.5,
+    save_total_limit: int = 3,
+    report_to: str = "none",
 ):
     torch.backends.cuda.enable_flash_sdp(False)  
     torch.backends.cuda.enable_mem_efficient_sdp(False)
@@ -134,8 +137,12 @@ def train(
     print("train_dataset: ", train_dataset)
     print("eval_dataset: ", eval_dataset)
 
-    llm_model = AutoModelForCausalLM.from_pretrained(model_path, torch_dtype=torch.bfloat16, device_map="auto")
-    device = llm_model.device
+    if reward_type in ("sasrec", "semantic"):
+        from sft import load_sft_model
+        llm_model = load_sft_model(model_path, torch_dtype=torch.bfloat16, device_map="auto")
+        device = llm_model.device
+    else:
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     tokenizer = AutoTokenizer.from_pretrained(model_path)
     
     len_seq = 10
@@ -262,8 +269,8 @@ def train(
     os.environ["WANDB_MODE"] = "offline"
 
     training_args = GRPOConfig(output_dir=output_dir,
-                                save_steps=0.1,
-                                save_total_limit=20,
+                                save_steps=save_steps,
+                                save_total_limit=save_total_limit,
                                 eval_strategy="steps",
                                 max_completion_length=128,
                                 num_generations=num_generations,
@@ -280,10 +287,11 @@ def train(
                                 max_grad_norm= 0.3,
                                 num_train_epochs=num_train_epochs,
                                 bf16=True,
+                                model_init_kwargs={"torch_dtype": "bfloat16"},
                                 optim=("adamw_torch" if npu_support.IS_NPU else "paged_adamw_32bit"),
                                 lr_scheduler_type="cosine", 
                                 save_strategy="steps",
-                                report_to="wandb",
+                                report_to=report_to,
                                 run_name=wandb_run_name,
                             )
     trainer = ReReTrainer(
@@ -309,9 +317,10 @@ def train(
 
     trainer.save_model(output_dir)
 
-    output_dir = os.path.join(output_dir, "final_checkpoint")
-    trainer.model.save_pretrained(output_dir)
-    tokenizer.save_pretrained(output_dir)
+    final_dir = os.path.join(output_dir, "final_checkpoint")
+    trainer.save_model(final_dir)
+    if trainer.is_world_process_zero():
+        tokenizer.save_pretrained(final_dir)
     
 if __name__ == "__main__":
     Fire(train)
