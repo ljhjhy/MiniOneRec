@@ -228,6 +228,7 @@ class ReReTrainer(Trainer):
         #*loss
         dapo: bool = False,
         gspo: bool = False,
+        reward_std_floor: float = 0.0,
 
         #* others
         info_file: str = None,
@@ -389,6 +390,7 @@ class ReReTrainer(Trainer):
         self.dynamic_sampling = dynamic_sampling
         self.dapo = dapo
         self.gspo = gspo
+        self.reward_std_floor = float(reward_std_floor)
         # self.logits_processor = logits_processor
 
         # Check if the per_device_train/eval_batch_size * num processes can be divided by the number of generations
@@ -989,7 +991,8 @@ class ReReTrainer(Trainer):
         # Normalize the rewards to compute the advantages
         mean_grouped_rewards = mean_grouped_rewards.repeat_interleave(self.num_generations, dim=0)
         std_grouped_rewards = std_grouped_rewards.repeat_interleave(self.num_generations, dim=0)
-        advantages = (rewards - mean_grouped_rewards) / (std_grouped_rewards + 1e-4)
+        denom = torch.clamp(std_grouped_rewards, min=self.reward_std_floor) + 1e-4 if self.reward_std_floor > 0.0 else (std_grouped_rewards + 1e-4)
+        advantages = (rewards - mean_grouped_rewards) / denom
         # print(f"advantages: {advantages}")
 
         # Slice to keep only the local part of the data

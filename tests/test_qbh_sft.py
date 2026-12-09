@@ -239,6 +239,23 @@ class QBHSFTTests(unittest.TestCase):
             rl_logits = self.model(input_ids=full_ids, attention_mask=full_mask, logits_to_keep=5, **extracted).logits
         torch.testing.assert_close(rl_logits, full_logits, rtol=1e-5, atol=1e-5)
 
+    def test_ssr_reward_std_floor_prevents_miss_group_noise_amplification(self):
+        # Simulate one hit group (high std) and one miss group (tiny semantic std)
+        rewards = torch.tensor([
+            1.35, 0.15, 0.05, 0.0,   # hit group: std ~ 0.63 > floor=0.15
+            0.04, 0.02, 0.00, 0.00,  # miss group: std ~ 0.019 << floor=0.15
+        ], dtype=torch.float32)
+        grouped = rewards.view(2, 4)
+        mean = grouped.mean(dim=1, keepdim=True)
+        std = grouped.std(dim=1, keepdim=True)
+        adv_raw = ((grouped - mean) / (std + 1e-4)).view(-1)
+        adv_floored = ((grouped - mean) / (torch.clamp(std, min=0.15) + 1e-4)).view(-1)
+        # Hit group must be identical; miss group peak advantage must be dampened cleanly
+        torch.testing.assert_close(adv_floored[:4], adv_raw[:4], rtol=1e-5, atol=1e-5)
+        self.assertGreater(adv_raw[4].item(), 1.0)
+        self.assertLess(adv_floored[4].item(), 0.25)
+        self.assertGreater(adv_floored[4].item(), 0.05)
+
 
 if __name__ == "__main__":
     torch.set_num_threads(1)

@@ -68,6 +68,8 @@ def train(
     item_meta_path: str = "",
     dapo: bool = False,
     gspo: bool = False,
+    sem_reward_weight: float = 0.35,
+    reward_std_floor: float = 0.0,
     save_steps: float = 0.5,
     save_total_limit: int = 3,
     report_to: str = "none",
@@ -158,6 +160,22 @@ def train(
         with open(ada_path, "rb") as f:
             item_ada_embd = pickle.load(f)
         item_ada_embd = torch.tensor(item_ada_embd).to(llm_model.device)
+    zca_sid2idx = None
+    zca_item_embs = None
+    if reward_type == "qbh_ssr":
+        import torch.nn.functional as F
+        from qbh_adapter import default_emb_path_from_index
+        emb_path = default_emb_path_from_index(sid_index_path)
+        with open(sid_index_path, "r") as f:
+            idx_map = json.load(f)
+        raw_embs = torch.from_numpy(np.load(emb_path)).float()
+        raw_embs = F.normalize(raw_embs, dim=-1, eps=1e-6)
+        centered = raw_embs - raw_embs.mean(dim=0, keepdim=True)
+        _, sv, vh = torch.linalg.svd(centered, full_matrices=False)
+        eps = 1e-3 * sv[0].clamp_min(1e-6)
+        zca_item_embs = F.normalize((centered @ vh.T) * (sv + eps).pow(-0.5) @ vh, dim=-1, eps=1e-6)
+        zca_sid2idx = {"".join(toks[:3]): int(k) for k, toks in idx_map.items() if int(k) < zca_item_embs.shape[0]}
+        print(f"Loaded isotropic ZCA semantic reward table ({len(zca_sid2idx)} items, weight={sem_reward_weight}).")
 
     print("Load item_ada_embd successfully.")
 
@@ -254,10 +272,30 @@ def train(
     
 
 
+    def qbh_ssr_reward(prompts, completions):
+        history = [prompt2history[prompt] for prompt in prompts]
+        targets = [history2target[elm] for elm in history]
+        rewards = []
+        for comp, tgt in zip(completions, targets):
+            c_sid = comp.strip("\n\" ")
+            t_sid = tgt.strip("\n\" ")
+            ci = zca_sid2idx.get(c_sid)
+            ti = zca_sid2idx.get(t_sid)
+            if ci is None or ti is None:
+                rewards.append(0.0)
+            elif ci == ti:
+                rewards.append(float(sem_reward_weight))
+            else:
+                sim = float(torch.dot(zca_item_embs[ci], zca_item_embs[ti]).item())
+                rewards.append(float(sem_reward_weight) * max(0.0, sim))
+        return rewards
+
     if reward_type == "rule":
         reward_fun = rule_reward
     elif reward_type == "ranking":
         reward_fun = [rule_reward, ndcg_rule_reward]
+    elif reward_type == "qbh_ssr":
+        reward_fun = [rule_reward, ndcg_rule_reward, qbh_ssr_reward]
     elif reward_type == "ranking_only":
         reward_fun = ndcg_rule_reward
     elif reward_type == "semantic":
@@ -299,6 +337,7 @@ def train(
         base_model=model_path,
         dapo=dapo,
         gspo=gspo,
+        reward_std_floor=reward_std_floor,
         add_gt=add_gt,
         dynamic_sampling=dynamic_sampling,
         beam_search=beam_search,
